@@ -1,62 +1,41 @@
+from functools import lru_cache
+
 import fitz
-import easyocr
-import os
-
-reader = easyocr.Reader(['en'])
 
 
-def extract_text_pymupdf(uploaded_file):
+@lru_cache(maxsize=1)
+def _get_ocr_reader():
+    # Imported and created lazily: EasyOCR pulls in PyTorch and downloads
+    # models, which is only worth paying for when a PDF has no text layer.
+    import easyocr
 
-    text = ""
-
-    pdf = fitz.open(
-        stream=uploaded_file.getvalue(),
-        filetype="pdf"
-    )
-
-    for page in pdf:
-        text += page.get_text()
-
-    pdf.close()
-
-    return text
+    return easyocr.Reader(["en"])
 
 
-def extract_text_ocr(uploaded_file):
+def extract_text_pymupdf(pdf_bytes):
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as pdf:
+        return "".join(page.get_text() for page in pdf)
 
-    text = ""
 
-    pdf = fitz.open(
-        stream=uploaded_file.getvalue(),
-        filetype="pdf"
-    )
+def extract_text_ocr(pdf_bytes):
+    reader = _get_ocr_reader()
+    pages = []
 
-    os.makedirs("temp", exist_ok=True)
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as pdf:
+        for page in pdf:
+            pix = page.get_pixmap(matrix=fitz.Matrix(3, 3))
+            # Pass the PNG bytes straight to EasyOCR: no temp files to clean
+            # up or to collide between concurrent sessions.
+            result = reader.readtext(pix.tobytes("png"), detail=0)
+            pages.append("\n".join(result))
 
-    for page_number, page in enumerate(pdf):
+    return "\n".join(pages)
 
-        pix = page.get_pixmap(matrix=fitz.Matrix(3, 3))
 
-        image_path = f"temp/page_{page_number}.png"
-
-        pix.save(image_path)
-
-        result = reader.readtext(image_path, detail=0)
-
-        page_text = "\n".join(result)
-
-        text += page_text + "\n"
-
-        os.remove(image_path)
-    pdf.close()
-
-    return text
-
-def extract_text_from_pdf(uploaded_file):
-
-    text = extract_text_pymupdf(uploaded_file)
+def extract_text_from_pdf(pdf_bytes):
+    text = extract_text_pymupdf(pdf_bytes)
 
     if text.strip():
         return text
 
-    return extract_text_ocr(uploaded_file)
+    return extract_text_ocr(pdf_bytes)

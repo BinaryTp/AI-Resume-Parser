@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 
 from config import GEMINI_API_KEY
@@ -7,6 +8,8 @@ try:
     import google.generativeai as genai
 except ImportError:  # pragma: no cover - optional dependency
     genai = None
+
+logger = logging.getLogger(__name__)
 
 model = None
 if genai is not None and GEMINI_API_KEY:
@@ -31,12 +34,18 @@ def _fallback_parse_resume(text):
     if email_match:
         email = email_match.group(0)
 
-    phone_match = re.search(r"(\+?\d[\d\s().-]{7,}\d)", text)
-    if phone_match:
-        phone = phone_match.group(1).strip()
+    for phone_match in re.finditer(r"(\+?\d[\d\s().-]{7,}\d)", text):
+        candidate = phone_match.group(1).strip()
+        # Skip date ranges such as "2020-2024" or "2020 - 2024".
+        if re.fullmatch(r"\d{4}\s*[-.]\s*\d{4}", candidate):
+            continue
+        phone = candidate
+        break
 
     for line in lines:
         lowered = line.lower()
+        if lowered in {"resume", "curriculum vitae", "cv", "bio data", "biodata"}:
+            continue
         if not name and not re.search(r"@|\+\d|skills:|education:|projects:|certification", lowered):
             words = re.findall(r"[A-Za-z]+", line)
             if len(words) <= 4 and any(word.isalpha() for word in words):
@@ -121,9 +130,79 @@ def _fallback_parse_resume(text):
     }
 
 
+def _as_str(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_as_str(v) for v in value if v is not None)
+    return str(value).strip()
+
+
+def _as_str_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        # A model sometimes returns "Python, SQL" instead of a list.
+        return [part.strip() for part in re.split(r",|\n", value) if part.strip()]
+    if isinstance(value, (list, tuple)):
+        return [s for s in (_as_str(v) for v in value) if s]
+    return [_as_str(value)] if _as_str(value) else []
+
+
+def _as_dict_list(value, keys, list_keys=()):
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    items = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        item = {key: _as_str(entry.get(key)) for key in keys}
+        for key in list_keys:
+            item[key] = _as_str_list(entry.get(key))
+        items.append(item)
+    return items
+
+
+def _as_score(value):
+    try:
+        score = int(round(float(str(value).strip().rstrip("%").split("/")[0])))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100, score))
+
+
+def normalize_result(data):
+    """Coerce a parsed resume into the exact types the UI expects."""
+    return {
+        "name": _as_str(data.get("name")),
+        "email": _as_str(data.get("email")),
+        "phone": _as_str(data.get("phone")),
+        "github": _as_str(data.get("github")),
+        "linkedin": _as_str(data.get("linkedin")),
+        "summary": _as_str(data.get("summary")),
+        "skills": _as_str_list(data.get("skills")),
+        "education": _as_dict_list(
+            data.get("education"),
+            ("degree", "institution", "location", "start_date", "end_date", "grade"),
+        ),
+        "projects": _as_dict_list(
+            data.get("projects"), ("title", "description"), list_keys=("technologies",)
+        ),
+        "certifications": _as_dict_list(data.get("certifications"), ("name", "issuer", "year")),
+        "achievements": _as_str_list(data.get("achievements")),
+        "ats_score": _as_score(data.get("ats_score")),
+        "suggestions": _as_str_list(data.get("suggestions")),
+    }
+
+
 def analyze_resume(text):
     if not text or not text.strip():
-        return _fallback_parse_resume("")
+        result = normalize_result(_fallback_parse_resume(""))
+        result["_source"] = "fallback"
+        result["_error"] = "No text could be extracted from the PDF"
+        return result
 
     if model is not None:
         schema = {
@@ -195,18 +274,29 @@ Resume:
 """
 
         try:
-            response = model.generate_content(prompt, generation_config={"temperature": 0.2})
+            response = model.generate_content(
+                prompt,
+                generation_config={
+                    "temperature": 0.2,
+                    "response_mime_type": "application/json",
+                },
+            )
             response_text = (response.text or "").strip()
             response_text = response_text.replace("```json", "").replace("```", "").strip()
             data = json.loads(response_text)
-            data.setdefault("github", "")
-            data.setdefault("linkedin", "")
-            data.setdefault("ats_score", 0)
-            data.setdefault("suggestions", [])
-            data.setdefault("certifications", [])
-            data.setdefault("achievements", [])
-            return data
-        except Exception:
-            return _fallback_parse_resume(text)
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected a JSON object, got {type(data).__name__}")
+            result = normalize_result(data)
+            result["_source"] = "gemini"
+            return result
+        except Exception as exc:
+            logger.exception("Gemini analysis failed; using basic parser")
+            result = normalize_result(_fallback_parse_resume(text))
+            result["_source"] = "fallback"
+            result["_error"] = f"{type(exc).__name__}: {exc}"
+            return result
 
-    return _fallback_parse_resume(text)
+    result = normalize_result(_fallback_parse_resume(text))
+    result["_source"] = "fallback"
+    result["_error"] = "GEMINI_API_KEY is not set" if not GEMINI_API_KEY else "Gemini SDK is not installed"
+    return result
