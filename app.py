@@ -15,7 +15,7 @@ st.set_page_config(
 
 # -------------------- IMPORTS -------------------- #
 from config import MAX_ANALYSES_PER_SESSION, MAX_FILE_MB, MAX_PAGES
-from llm import ai_available, analyze_resume
+from llm import TRANSIENT_ERRORS, ai_available, analyze_resume
 from utils import PDFError, extract_text_from_pdf
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -92,12 +92,49 @@ def card(inner_html):
 # Streamlit reruns this script on every interaction. Caching on the file
 # bytes means each resume is extracted and sent to Gemini only once.
 
+class _DoNotCache(Exception):
+    """Carries a result out of a cached function without caching it."""
+
+    def __init__(self, result):
+        super().__init__("transient result")
+        self.result = result
+
+
 @st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
-def process_resume(pdf_bytes):
-    text, used_ocr = extract_text_from_pdf(pdf_bytes)
+def _extract(pdf_bytes):
+    # OCR can take a minute, so extraction is cached on its own.
+    return extract_text_from_pdf(pdf_bytes)
+
+
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
+def _analyze(text):
     result = analyze_resume(text)
-    result["meta"]["used_ocr"] = used_ocr
+    # Don't cache a fallback caused by a temporary Gemini problem, so that
+    # retrying (or re-uploading) calls Gemini again. Exceptions aren't cached.
+    if result["meta"].get("error_kind") in TRANSIENT_ERRORS:
+        raise _DoNotCache(result)
     return result
+
+
+def process_resume(pdf_bytes):
+    text, used_ocr = _extract(pdf_bytes)
+    try:
+        result = _analyze(text)
+    except _DoNotCache as transient:
+        result = transient.result
+    result = {**result, "meta": {**result["meta"], "used_ocr": used_ocr}}
+    return result
+
+
+FALLBACK_REASONS = {
+    "no_key": "Gemini AI is not configured on this server (no API key).",
+    "not_installed": "The Gemini library is not installed on this server.",
+    "auth": "The server's Gemini API key was rejected.",
+    "quota": "The Gemini API usage limit has been reached. Please try again in a few minutes.",
+    "overloaded": "Gemini is overloaded right now. Please try again in a minute.",
+    "bad_response": "Gemini returned an unreadable response.",
+    "other": "Gemini returned an unexpected error.",
+}
 
 
 # -------------------- LOAD CSS -------------------- #
@@ -193,12 +230,15 @@ if uploaded_file:
     if meta.get("source") == "gemini":
         st.success("✅ Resume analyzed with Gemini AI.")
     else:
+        kind = meta.get("error_kind", "")
+        reason = FALLBACK_REASONS.get(kind, "Gemini AI was unavailable.")
         st.warning(
-            "⚠️ Gemini AI was unavailable, so these results come from a basic "
-            "rule-based parser and may be incomplete."
+            f"⚠️ {reason} These results come from a basic rule-based parser and may be incomplete."
         )
+        if kind in TRANSIENT_ERRORS:
+            st.button("🔄 Try Gemini again", help="Re-run the analysis with Gemini AI.")
         if meta.get("error"):
-            logger.warning("Fallback used: %s", meta["error"])
+            logger.warning("Fallback used (%s): %s", kind, meta["error"])
 
     if meta.get("used_ocr"):
         st.info("🔎 This PDF had no text layer, so the text was read with OCR. Check the details for errors.")

@@ -401,12 +401,49 @@ _KEYWORD_SKILLS = [
 _HEADINGS = {"resume", "curriculum vitae", "cv", "bio data", "biodata"}
 
 
-def _section_line(lines, label):
+_SECTION_WORDS = (
+    "summary|profile|objective|about me|skills|technical skills|experience|work experience|"
+    "employment|internships?|education|projects|certifications?|achievements|awards|"
+    "languages|hobbies|interests|contact|references"
+)
+_HEADING_RE = re.compile(rf"^(?:{_SECTION_WORDS})\s*:?$", re.IGNORECASE)
+
+
+def _section_lines(lines, label, limit=15):
+    """Return the lines of a section, for both layouts:
+
+    "Skills: Python, Go" on one line, or a "Skills" heading followed by lines
+    up to the next heading.
+    """
+    pattern = re.compile(rf"^(?:[A-Za-z&]+\s+){{0,2}}{label}\s*(?::\s*(.*))?$", re.IGNORECASE)
+    for index, line in enumerate(lines):
+        match = pattern.match(line)
+        if not match:
+            continue
+        inline = (match.group(1) or "").strip()
+        if inline:
+            return [inline]
+        body = []
+        for following in lines[index + 1:index + 1 + limit]:
+            if _HEADING_RE.match(following):
+                break
+            body.append(following)
+        return body
+    return []
+
+
+def _bullets(lines):
+    """Join bullet points that the PDF wrapped over several lines."""
+    items = []
     for line in lines:
-        lowered = line.lower()
-        if lowered.startswith(label) or f"{label}:" in lowered:
-            return line.split(":", 1)[1].strip() if ":" in line else line
-    return ""
+        is_bullet = re.match(r"^[•\-*▪◦]\s*", line)
+        if is_bullet or not items:
+            items.append(re.sub(r"^[•\-*▪◦]\s*", "", line))
+        elif items[-1].rstrip().endswith((".", "!", "?")):
+            break  # a finished bullet followed by plain text: next job starts
+        else:
+            items[-1] = f"{items[-1]} {line}"
+    return [item.strip() for item in items if item.strip()]
 
 
 def _fallback_parse_resume(text):
@@ -429,6 +466,8 @@ def _fallback_parse_resume(text):
         lowered = line.lower()
         if lowered in _HEADINGS:
             continue
+        if _HEADING_RE.match(line):
+            continue
         if not re.search(r"@|\+\d|skills:|education:|projects:|experience:|certification", lowered):
             words = re.findall(r"[A-Za-z]+", line)
             if words and len(words) <= 4:
@@ -438,8 +477,8 @@ def _fallback_parse_resume(text):
     github = re.search(r"github\.com/[\w.-]+", text, re.IGNORECASE)
     linkedin = re.search(r"linkedin\.com/in/[\w.-]+", text, re.IGNORECASE)
 
-    raw_skills = _section_line(lines, "skills")
-    skills = [s.strip() for s in re.split(r",|\|", raw_skills) if s.strip()]
+    raw_skills = " ".join(_section_lines(lines, "skills"))
+    skills = [s.strip() for s in re.split(r",|\||•|·", raw_skills) if s.strip()]
     if not skills:
         skills = [
             skill.title()
@@ -447,9 +486,9 @@ def _fallback_parse_resume(text):
             if re.search(rf"\b{re.escape(skill)}\b", text, re.IGNORECASE)
         ][:8]
 
-    education_text = _section_line(lines, "education")
-    experience_text = _section_line(lines, "experience")
-    projects_text = _section_line(lines, "projects")
+    education_lines = _section_lines(lines, "education")
+    experience_lines = _section_lines(lines, "experience")
+    project_lines = _section_lines(lines, "projects")
 
     return {
         "name": name,
@@ -457,12 +496,17 @@ def _fallback_parse_resume(text):
         "phone": phone,
         "github": github.group(0) if github else "",
         "linkedin": linkedin.group(0) if linkedin else "",
-        "summary": _section_line(lines, "summary"),
+        "summary": " ".join(_section_lines(lines, "(?:summary|profile|objective)")),
         "skills": skills,
-        "experience": [{"role": experience_text, "highlights": []}] if experience_text else [],
-        "education": [{"degree": education_text}] if education_text else [],
-        "projects": [{"title": projects_text, "description": projects_text, "technologies": skills[:5]}]
-        if projects_text else [],
+        "experience": [{"role": experience_lines[0], "highlights": _bullets(experience_lines[1:])[:3]}]
+        if experience_lines else [],
+        "education": [{"degree": education_lines[0], "institution": " ".join(education_lines[1:2])}]
+        if education_lines else [],
+        "projects": [{
+            "title": project_lines[0],
+            "description": " ".join(project_lines[1:3]) or project_lines[0],
+            "technologies": [],
+        }] if project_lines else [],
         "certifications": [],
         "achievements": [],
         "quality_score": None,
@@ -478,6 +522,32 @@ def _fallback_parse_resume(text):
 # PUBLIC ENTRY POINT
 # ==========================================================
 
+def classify_error(exc):
+    """Map a Gemini failure to a category that is safe to show to users.
+
+    Categories: auth (key rejected), quota (rate or quota limit),
+    overloaded (server busy or timed out), bad_response, other.
+    """
+    if genai_errors is not None and isinstance(exc, genai_errors.APIError):
+        message = str(exc).lower()
+        if exc.code in (401, 403) or "api key" in message or "api_key" in message:
+            return "auth"
+        if exc.code == 429:
+            return "quota"
+        if exc.code in (500, 502, 503, 504):
+            return "overloaded"
+        return "other"
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return "bad_response"
+    if "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower():
+        return "overloaded"
+    return "other"
+
+
+# Failures worth retrying soon; results caused by these are not cached.
+TRANSIENT_ERRORS = {"quota", "overloaded", "bad_response", "other"}
+
+
 def analyze_resume(text):
     """Analyze resume text. Always returns a complete, normalized result.
 
@@ -485,11 +555,12 @@ def analyze_resume(text):
       source: "gemini" or "fallback"; error: why the fallback was used;
       warnings: list of user-facing notices.
     """
-    meta = {"source": "fallback", "error": "", "warnings": [], "model": ""}
+    meta = {"source": "fallback", "error": "", "error_kind": "", "warnings": [], "model": ""}
     text = text or ""
 
     if not text.strip():
         meta["error"] = "No text could be extracted from the PDF"
+        meta["error_kind"] = "no_text"
         result = apply_scores(normalize_result(_fallback_parse_resume("")))
         result["meta"] = meta
         return result
@@ -522,11 +593,14 @@ def analyze_resume(text):
         except Exception as exc:
             logger.exception("Gemini analysis failed; using basic parser")
             meta["error"] = f"{type(exc).__name__}: {exc}"
+            meta["error_kind"] = classify_error(exc)
             data = None
     elif genai is None:
         meta["error"] = "The google-genai package is not installed"
+        meta["error_kind"] = "not_installed"
     else:
         meta["error"] = "GEMINI_API_KEY is not set"
+        meta["error_kind"] = "no_key"
 
     if data is None:
         data = _fallback_parse_resume(clean_text)
