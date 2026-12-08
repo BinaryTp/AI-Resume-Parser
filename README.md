@@ -46,18 +46,6 @@ The results can be downloaded as JSON.
 
 ---
 
-# 📸 Screenshots
-
-| Home | Candidate info & skills |
-|------|-------------------------|
-| ![Home](Screenshots/Home.png) | ![Candidate info and skills](Screenshots/Candidate%20info%20%26%20skills.png) |
-
-| ATS score | Projects |
-|-----------|----------|
-| ![ATS score](Screenshots/Ats%20score.png) | ![Projects](Screenshots/projects.png) |
-
----
-
 # ✨ Features
 
 ✅ **PDF upload** with size and page limits, plus clear errors for corrupt or password-protected files
