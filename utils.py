@@ -1,5 +1,6 @@
 """PDF text extraction with an OCR fallback for scanned resumes."""
 
+import unicodedata
 from functools import lru_cache
 
 import fitz
@@ -70,13 +71,22 @@ def extract_text_ocr(pdf):
 def extract_text_from_pdf(pdf_bytes):
     """Return (text, used_ocr). Raises PDFError for files we cannot handle."""
     with _open_pdf(pdf_bytes) as pdf:
-        text = extract_text_pymupdf(pdf)
+        text = normalize_text(extract_text_pymupdf(pdf))
         if text.strip():
             return text, False
 
-        text = extract_text_ocr(pdf)
+        text = normalize_text(extract_text_ocr(pdf))
 
     if not text.strip():
         raise PDFError("No readable text was found in this PDF, even with OCR.")
 
     return text, True
+
+
+def normalize_text(text):
+    """Expand ligatures (ﬁ, ﬀ, ﬃ ...) and other compatibility characters.
+
+    PDFs made by Word or LaTeX often store "ffi" in "Office" as one glyph,
+    which would otherwise reach the parser as "Oﬃce".
+    """
+    return unicodedata.normalize("NFKC", text)

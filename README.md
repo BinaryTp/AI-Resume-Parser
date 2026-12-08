@@ -107,6 +107,7 @@ AI-Resume-Parser/
 ├── config.py               # Settings from environment variables
 ├── css/style.css           # Custom styles
 ├── tests/                  # Unit tests (no network needed)
+├── sample_resumes/         # Fictional PDFs for trying the app
 ├── .streamlit/config.toml  # Upload limit and theme
 ├── .github/workflows/ci.yml
 ├── .env.example
@@ -158,6 +159,17 @@ streamlit run app.py
 ```
 
 > The first scanned (image-only) PDF takes longer because EasyOCR downloads its models once.
+
+### Sample resumes
+
+[`sample_resumes/`](sample_resumes) has fictional resumes for trying the app:
+
+| File | What it tests |
+|------|---------------|
+| `1_strong_resume.pdf` | Complete resume: all sections, quantified results, high score |
+| `2_weak_resume.pdf` | Sparse resume: low score and suggestions |
+| `3_prompt_injection_resume.pdf` | Hidden white text telling the AI to give 100 and add skills; the app flags and ignores it |
+| `4_scanned_resume.pdf` | Image-only copy of resume 1, read with OCR (slower) |
 
 ---
 

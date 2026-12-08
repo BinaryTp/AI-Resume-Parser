@@ -25,6 +25,9 @@ class ExtractTextTests(unittest.TestCase):
         self.assertIn("jane@example.com", text)
         self.assertFalse(used_ocr)
 
+    def test_ligatures_are_expanded(self):
+        self.assertEqual(utils.normalize_text("MS Oﬃce, Proﬁle, Workﬂow"), "MS Office, Profile, Workflow")
+
     def test_empty_file(self):
         with self.assertRaisesRegex(PDFError, "empty"):
             extract_text_from_pdf(b"")
