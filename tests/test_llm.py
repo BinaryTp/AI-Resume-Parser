@@ -212,6 +212,56 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual(client.models.generate_content.call_count, 1)
 
 
+@unittest.skipIf(llm.genai is None, "google-genai not installed")
+class ErrorClassificationTests(unittest.TestCase):
+    def api_error(self, code, message="error"):
+        return llm.genai_errors.APIError(code, {"error": {"message": message, "status": "X"}})
+
+    def test_categories(self):
+        bad_key = self.api_error(400, "API key not valid. Please pass a valid API key.")
+        self.assertEqual(llm.classify_error(bad_key), "auth")
+        self.assertEqual(llm.classify_error(self.api_error(403)), "auth")
+        self.assertEqual(llm.classify_error(self.api_error(429)), "quota")
+        self.assertEqual(llm.classify_error(self.api_error(503)), "overloaded")
+        self.assertEqual(llm.classify_error(json.JSONDecodeError("x", "", 0)), "bad_response")
+        self.assertEqual(llm.classify_error(RuntimeError("boom")), "other")
+
+    def test_no_key_is_reported(self):
+        with mock.patch.object(llm, "GEMINI_API_KEY", ""):
+            result = analyze_resume(SAMPLE_RESUME)
+        self.assertEqual(result["meta"]["error_kind"], "no_key")
+
+    def test_overload_is_reported(self):
+        with mock.patch.object(llm, "ai_available", return_value=True), \
+                mock.patch.object(llm, "_call_gemini", side_effect=self.api_error(503)), \
+                self.assertLogs(llm.logger, "ERROR"):
+            result = analyze_resume(SAMPLE_RESUME)
+        self.assertEqual(result["meta"]["error_kind"], "overloaded")
+        self.assertIn("overloaded", llm.TRANSIENT_ERRORS)
+
+
+class FallbackHeadingLayoutTests(unittest.TestCase):
+    RESUME = (
+        "Priya Sharma\npriya@example.com\nSummary\nBackend engineer with 5 years of experience.\n"
+        "Skills\nPython, Go, SQL, GitHub\nActions, Docker\n"
+        "Experience\nSenior Engineer — Nimbus, 2022 – Present\n• Cut latency from 480 ms\nto 120 ms.\n"
+        "• Reduced cost by 32%.\nEngineer — ShopKart, 2020 – 2022\n"
+        "Education\nB.Tech CSE, NIT Trichy\n"
+    )
+
+    def test_sections_with_headings_on_their_own_line(self):
+        data = llm._fallback_parse_resume(self.RESUME)
+        self.assertEqual(data["name"], "Priya Sharma")
+        self.assertEqual(data["summary"], "Backend engineer with 5 years of experience.")
+        self.assertEqual(data["skills"], ["Python", "Go", "SQL", "GitHub Actions", "Docker"])
+        self.assertEqual(data["experience"][0]["role"], "Senior Engineer — Nimbus, 2022 – Present")
+        self.assertEqual(
+            data["experience"][0]["highlights"],
+            ["Cut latency from 480 ms to 120 ms.", "Reduced cost by 32%."],
+        )
+        self.assertEqual(data["education"][0]["degree"], "B.Tech CSE, NIT Trichy")
+
+
 class NormalizeResultTests(unittest.TestCase):
     def test_score_is_coerced_and_clamped(self):
         self.assertEqual(normalize_result({"quality_score": "78/100"})["quality_score"], 78)
