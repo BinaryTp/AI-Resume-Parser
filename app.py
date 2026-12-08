@@ -1,4 +1,9 @@
+import hashlib
 import html
+import json
+import logging
+from pathlib import Path
+
 import streamlit as st
 
 # -------------------- PAGE CONFIG -------------------- #
@@ -9,57 +14,20 @@ st.set_page_config(
 )
 
 # -------------------- IMPORTS -------------------- #
-from utils import extract_text_from_pdf
-from llm import analyze_resume
+from config import MAX_ANALYSES_PER_SESSION, MAX_FILE_MB, MAX_PAGES
+from llm import ai_available, analyze_resume
+from utils import PDFError, extract_text_from_pdf
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("app")
 
-# ==========================================================
-# UI COMPONENTS
-# ==========================================================
+BASE_DIR = Path(__file__).resolve().parent
+APP_VERSION = "1.1.0"
+
 
 # ==========================================================
 # UI HELPERS
 # ==========================================================
-
-def section_title(title, icon):
-
-    st.markdown(
-        f"""
-        <h3 style="
-            color:white;
-            margin-bottom:20px;
-            font-size:24px;
-            font-weight:700;
-        ">
-            {icon} {title}
-        </h3>
-        """,
-        unsafe_allow_html=True
-    )
-
-
-def skill_badges(skills):
-
-    html = ""
-
-    for skill in skills:
-
-        html += f'<span class="badge">{sanitize_text(skill)}</span> '
-
-    st.markdown(html, unsafe_allow_html=True)
-
-
-
-
-def is_non_empty(value):
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, list):
-        return any(is_non_empty(item) for item in value)
-    return bool(value)
-
 
 def sanitize_text(value):
     if value is None:
@@ -67,14 +35,78 @@ def sanitize_text(value):
     return html.escape(str(value)).replace("\n", "<br>")
 
 
+def section_title(title, icon):
+    st.markdown(
+        f"""
+        <h3 style="
+            color:white;
+            margin:28px 0 16px;
+            font-size:24px;
+            font-weight:700;
+        ">
+            {icon} {sanitize_text(title)}
+        </h3>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+def skill_badges(skills):
+    badges = " ".join(
+        f'<span class="badge">{sanitize_text(skill)}</span>' for skill in skills
+    )
+    st.markdown(badges, unsafe_allow_html=True)
+
+
+def safe_link(url):
+    """Render a URL as a link only if it is http(s); otherwise as escaped text."""
+    url = str(url).strip()
+    if not url:
+        return ""
+    href = url if url.lower().startswith(("http://", "https://")) else f"https://{url}"
+    if any(c in href for c in '<>"\' '):
+        return sanitize_text(url)
+    return (
+        f'<a href="{html.escape(href, quote=True)}" target="_blank" '
+        f'rel="noopener noreferrer">{sanitize_text(url)}</a>'
+    )
+
+
+def date_range(start, end):
+    return " – ".join(part for part in (start, end) if part)
+
+
+def card(inner_html):
+    st.markdown(
+        f"""
+        <div style="background:#111827; padding:20px; border-radius:12px;
+        border:1px solid #334155; margin-bottom:12px;">
+        {inner_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# -------------------- CACHED PIPELINE -------------------- #
+# Streamlit reruns this script on every interaction. Caching on the file
+# bytes means each resume is extracted and sent to Gemini only once.
+
+@st.cache_data(show_spinner=False, max_entries=64, ttl=3600)
+def process_resume(pdf_bytes):
+    text, used_ocr = extract_text_from_pdf(pdf_bytes)
+    result = analyze_resume(text)
+    result["meta"]["used_ocr"] = used_ocr
+    return result
+
 
 # -------------------- LOAD CSS -------------------- #
 def load_css():
-    with open("css/style.css") as f:
-        st.markdown(
-            f"<style>{f.read()}</style>",
-            unsafe_allow_html=True
-        )
+    css_path = BASE_DIR / "css" / "style.css"
+    st.markdown(
+        f"<style>{css_path.read_text(encoding='utf-8')}</style>",
+        unsafe_allow_html=True
+    )
 
 
 load_css()
@@ -101,14 +133,28 @@ Extract structured information from resumes in seconds using Artificial Intellig
 
 st.divider()
 
+if not ai_available():
+    st.info(
+        "ℹ️ Gemini AI is not configured (no `GEMINI_API_KEY`), so the app is "
+        "running with its basic rule-based parser."
+    )
+
 
 # -------------------- FILE UPLOADER -------------------- #
 st.markdown("### 📄 Upload Resume")
 
 uploaded_file = st.file_uploader(
-    "",
+    "Upload Resume",
     type=["pdf"],
-    help="Upload a PDF resume to begin AI parsing."
+    help=(
+        f"PDF only, up to {MAX_FILE_MB} MB and {MAX_PAGES} pages. "
+        "The resume text is sent to Google Gemini for analysis and is not stored by this app."
+    ),
+    label_visibility="collapsed",
+)
+st.caption(
+    f"PDF up to {MAX_FILE_MB} MB / {MAX_PAGES} pages. "
+    "🔒 Your resume is processed in memory and sent to Google Gemini for analysis; this app does not store it."
 )
 
 
@@ -118,161 +164,201 @@ uploaded_file = st.file_uploader(
 
 if uploaded_file:
 
-    st.success("✅ Resume uploaded successfully.")
+    pdf_bytes = uploaded_file.getvalue()
+    file_hash = hashlib.sha256(pdf_bytes).hexdigest()
 
-    # Extract text
-    resume_text = extract_text_from_pdf(uploaded_file)
+    # Per-session cap on new analyses, to protect the API quota of a public demo.
+    analyzed = st.session_state.setdefault("analyzed_files", set())
+    if file_hash not in analyzed and len(analyzed) >= MAX_ANALYSES_PER_SESSION:
+        st.error(
+            f"❌ You have reached the limit of {MAX_ANALYSES_PER_SESSION} resumes per session. "
+            "Please refresh the page later to analyze more."
+        )
+        st.stop()
 
-    # Gemini Analysis
-    with st.spinner("🤖 Gemini AI is analyzing your resume..."):
-        ai_response = analyze_resume(resume_text)
+    with st.spinner("🤖 Analyzing your resume… (scanned PDFs can take up to a minute)"):
+        try:
+            ai_response = process_resume(pdf_bytes)
+        except PDFError as exc:
+            st.error(f"❌ {exc}")
+            st.stop()
+        except Exception:
+            logger.exception("Unexpected error while processing resume")
+            st.error("❌ Something went wrong while processing this resume. Please try another file.")
+            st.stop()
 
-   
-   
+    analyzed.add(file_hash)
+    meta = ai_response.get("meta", {})
+
+    if meta.get("source") == "gemini":
+        st.success("✅ Resume analyzed with Gemini AI.")
+    else:
+        st.warning(
+            "⚠️ Gemini AI was unavailable, so these results come from a basic "
+            "rule-based parser and may be incomplete."
+        )
+        if meta.get("error"):
+            logger.warning("Fallback used: %s", meta["error"])
+
+    if meta.get("used_ocr"):
+        st.info("🔎 This PDF had no text layer, so the text was read with OCR. Check the details for errors.")
+
+    for warning in meta.get("warnings", []):
+        st.warning(f"⚠️ {warning}")
+
     # ==========================================================
     # PROFILE + SKILLS
     # ==========================================================
 
     left, right = st.columns(2, gap="large")
 
-    # ---------------- Candidate ---------------- #
-
     with left:
+
+        name = sanitize_text(ai_response.get("name") or "Not Available")
+        email = sanitize_text(ai_response.get("email") or "Not Available")
+        phone = sanitize_text(ai_response.get("phone") or "Not Available")
 
         st.markdown(f"""
         <div class="card">
 
         <h3>👤 Candidate Information</h3>
 
-        <p><b>Name</b><br>{ai_response.get("name","Not Available")}</p>
+        <p><b>Name</b><br>{name}</p>
 
-        <p><b>Email</b><br>{ai_response.get("email","Not Available")}</p>
+        <p><b>Email</b><br>{email}</p>
 
-        <p><b>Phone</b><br>{ai_response.get("phone","Not Available")}</p>
+        <p><b>Phone</b><br>{phone}</p>
 
         </div>
         """, unsafe_allow_html=True)
-
-
-    # ---------------- Skills ---------------- #
 
     with right:
 
         section_title("Skills", "💻")
 
-        skill_badges(ai_response.get("skills", []))
-
-        st.markdown("</div>", unsafe_allow_html=True)
+        skills = ai_response.get("skills", [])
+        if skills:
+            skill_badges(skills)
+        else:
+            st.caption("No skills detected.")
 
     # ==========================================================
     # ATS SCORE
     # ==========================================================
 
     ats_score = ai_response.get("ats_score", 0)
+    breakdown = ai_response.get("score_breakdown", {})
 
-
-    st.markdown(
-        """
-        <h3 style="color:white; margin-bottom:20px;">
-            ⭐ ATS Resume Score
-        </h3>
-        """,
-        unsafe_allow_html=True
-    )
+    section_title("ATS Resume Score", "⭐")
 
     st.progress(ats_score / 100)
 
-    col1, col2, col3 = st.columns([1,1,1])
+    col1, col2, col3 = st.columns(3)
 
-    with col2:
-
+    with col1:
         st.metric(
-            label="Overall Score",
-            value=f"{ats_score}/100"
+            "Completeness",
+            f"{breakdown.get('completeness', 0)}/100",
+            help="Calculated from which sections and details the resume contains.",
+        )
+    with col2:
+        st.metric("Overall Score", f"{ats_score}/100")
+    with col3:
+        quality = breakdown.get("quality")
+        st.metric(
+            "Writing Quality",
+            "N/A" if quality is None else f"{quality}/100",
+            help="Rated by Gemini AI: clarity, action verbs and quantified impact.",
         )
 
     if ats_score >= 90:
         st.success("🌟 Excellent Resume")
-
     elif ats_score >= 75:
         st.success("✅ Good Resume")
-
     elif ats_score >= 60:
         st.warning("⚠️ Average Resume")
-
     else:
         st.error("❌ Resume Needs Improvement")
 
-    st.markdown("</div>", unsafe_allow_html=True)
+    # ==========================================================
+    # PROFESSIONAL SUMMARY
+    # ==========================================================
 
+    summary = ai_response.get("summary", "")
+
+    if summary:
+
+        section_title("Professional Summary", "📝")
+
+        st.markdown(f"""
+        <div class="summary-box">
+        {sanitize_text(summary)}
+        </div>
+        """, unsafe_allow_html=True)
+
+    # ==========================================================
+    # EXPERIENCE
+    # ==========================================================
+
+    experience = ai_response.get("experience", [])
+
+    if experience:
+
+        section_title("Work Experience", "💼")
+
+        for job in experience:
+            heading = " · ".join(
+                sanitize_text(part) for part in (job.get("role"), job.get("company")) if part
+            )
+            lines = [f"<h3>{heading}</h3>"] if heading else []
+            dates = date_range(job.get("start_date"), job.get("end_date"))
+            if dates:
+                lines.append(f"<p>📅 {sanitize_text(dates)}</p>")
+            if job.get("location"):
+                lines.append(f"<p>📍 {sanitize_text(job['location'])}</p>")
+            if job.get("highlights"):
+                items = "".join(f"<li>{sanitize_text(h)}</li>" for h in job["highlights"])
+                lines.append(f"<ul>{items}</ul>")
+            card("".join(lines))
 
     # ==========================================================
     # EDUCATION
     # ==========================================================
 
     education = ai_response.get("education", [])
-    if isinstance(education, dict):
-        education = [education]
 
-    valid_education = [
-        edu for edu in education
-        if any(is_non_empty(edu.get(key, "")) for key in ("degree", "institution", "location", "start_date", "end_date", "grade"))
-    ]
-
-    if valid_education:
+    if education:
 
         section_title("Education", "🎓")
 
-        for edu in valid_education:
-            degree = sanitize_text(edu.get("degree", ""))
-            institution = sanitize_text(edu.get("institution", ""))
-            location = sanitize_text(edu.get("location", ""))
-            start_date = sanitize_text(edu.get("start_date", ""))
-            end_date = sanitize_text(edu.get("end_date", ""))
-            grade = sanitize_text(edu.get("grade", ""))
-
-            st.markdown(f"""
-            <div style="background:#111827;
-            padding:20px;
-            border-radius:12px;
-            border:1px solid #334155;">
-
-            <h3>{degree}</h3>
-
-            <p>🏫 {institution}</p>
-
-            <p>📍 {location}</p>
-
-            <p>📅 {start_date} - {end_date}</p>
-
-            <p>🎖 {grade}</p>
-
-            </div>
-        """, unsafe_allow_html=True)
-       
+        for edu in education:
+            lines = [f"<h3>{sanitize_text(edu['degree'])}</h3>"] if edu.get("degree") else []
+            if edu.get("institution"):
+                lines.append(f"<p>🏫 {sanitize_text(edu['institution'])}</p>")
+            if edu.get("location"):
+                lines.append(f"<p>📍 {sanitize_text(edu['location'])}</p>")
+            dates = date_range(edu.get("start_date"), edu.get("end_date"))
+            if dates:
+                lines.append(f"<p>📅 {sanitize_text(dates)}</p>")
+            if edu.get("grade"):
+                lines.append(f"<p>🎖 {sanitize_text(edu['grade'])}</p>")
+            card("".join(lines))
 
     # ==========================================================
     # PROJECTS
     # ==========================================================
 
     projects = ai_response.get("projects", [])
-    if isinstance(projects, dict):
-        projects = [projects]
 
-    valid_projects = [
-        project for project in projects
-        if any(is_non_empty(project.get(key, "")) for key in ("title", "description", "technologies"))
-    ]
-
-    if valid_projects:
-
+    if projects:
 
         section_title("Projects", "📂")
 
-        for project in valid_projects:
-            title = sanitize_text(project.get("title", "Untitled Project"))
-            desc = sanitize_text(project.get("description", "No description available."))
-            tech = project.get("technologies", []) or []
+        for project in projects:
+            # st.expander labels are rendered as markdown, not HTML, so use the raw title.
+            title = project.get("title") or "Untitled Project"
+            desc = sanitize_text(project.get("description") or "No description available.")
+            tech = project.get("technologies", [])
 
             with st.expander(f"🚀 {title}", expanded=False):
                 st.markdown(f"""
@@ -285,135 +371,113 @@ if uploaded_file:
                     st.markdown("#### 🛠 Technologies")
                     skill_badges(tech)
 
-        st.markdown("</div>", unsafe_allow_html=True)
-
-
     # ==========================================================
     # CERTIFICATIONS
     # ==========================================================
 
     certifications = ai_response.get("certifications", [])
-    if isinstance(certifications, dict):
-        certifications = [certifications]
 
-    valid_certifications = [
-        cert for cert in certifications
-        if any(is_non_empty(cert.get(key, "")) for key in ("name", "issuer", "year"))
-    ]
+    if certifications:
 
-    if valid_certifications:
-
-        
         section_title("Certifications", "📜")
 
-        for cert in valid_certifications:
+        for cert in certifications:
             st.markdown(f"""
             <div class="simple-card">
-                <b>{sanitize_text(cert.get("name", ""))}</b><br>
-                <span>{sanitize_text(cert.get("issuer", ""))}</span><br>
-                <small>{sanitize_text(cert.get("year", ""))}</small>
+                <b>{sanitize_text(cert.get("name"))}</b><br>
+                <span>{sanitize_text(cert.get("issuer"))}</span><br>
+                <small>{sanitize_text(cert.get("year"))}</small>
             </div>
             """, unsafe_allow_html=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
 
     # ==========================================================
     # ACHIEVEMENTS
     # ==========================================================
 
-    achievements = ai_response.get("achievements", []) or []
-    valid_achievements = [achievement for achievement in achievements if is_non_empty(achievement)]
+    achievements = ai_response.get("achievements", [])
 
-    if valid_achievements:
+    if achievements:
 
         section_title("Achievements", "🏆")
 
-        for achievement in valid_achievements:
-            st.markdown(f"✅ {sanitize_text(achievement)}")
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
+        for achievement in achievements:
+            st.markdown(f"✅ {sanitize_text(achievement)}", unsafe_allow_html=True)
 
     # ==========================================================
     # PROFESSIONAL LINKS
     # ==========================================================
 
-    github = ai_response.get("github","")
-    linkedin = ai_response.get("linkedin","")
+    github = ai_response.get("github", "")
+    linkedin = ai_response.get("linkedin", "")
 
     if github or linkedin:
 
         section_title("Professional Links", "🔗")
 
+        links = []
         if github:
-            st.markdown(f"**GitHub:** {github}")
-
+            links.append(f"<p><b>GitHub:</b> {safe_link(github)}</p>")
         if linkedin:
-            st.markdown(f"**LinkedIn:** {linkedin}")
+            links.append(f"<p><b>LinkedIn:</b> {safe_link(linkedin)}</p>")
 
-        st.markdown("</div>", unsafe_allow_html=True)
-
-
-    # ==========================================================
-    # PROFESSIONAL SUMMARY
-    # ==========================================================
-
-    summary = ai_response.get("summary", "")
-
-    if is_non_empty(summary):
-
-        section_title("Professional Summary", "📝")
-
-        st.markdown(f"""
-        <div class="summary-box">
-        {sanitize_text(summary)}
-        </div>
-        """, unsafe_allow_html=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
+        st.markdown("".join(links), unsafe_allow_html=True)
 
     # ==========================================================
-    # AI SUGGESTIONS
+    # SUGGESTIONS
     # ==========================================================
 
-    suggestions = ai_response.get("suggestions", []) or []
-    valid_suggestions = [suggestion for suggestion in suggestions if is_non_empty(suggestion)]
+    suggestions = ai_response.get("suggestions", [])
 
-    if valid_suggestions:
+    if suggestions:
 
-        section_title("AI Suggestions", "💡")
+        is_ai = meta.get("source") == "gemini"
+        section_title("AI Suggestions" if is_ai else "General Suggestions", "💡")
 
-        for suggestion in valid_suggestions:
+        for suggestion in suggestions:
             st.markdown(f"""
             <div class="suggestion-card">
                 ✅ {sanitize_text(suggestion)}
             </div>
             """, unsafe_allow_html=True)
 
-        st.markdown("</div>", unsafe_allow_html=True)
+    # ==========================================================
+    # EXPORT
+    # ==========================================================
+
+    section_title("Export", "⬇️")
+
+    export = {k: v for k, v in ai_response.items() if k != "meta"}
+    export["source"] = meta.get("source")
+    export_name = Path(uploaded_file.name).stem or "resume"
+
+    st.download_button(
+        "Download parsed resume (JSON)",
+        data=json.dumps(export, indent=2, ensure_ascii=False),
+        file_name=f"{export_name}_parsed.json",
+        mime="application/json",
+        on_click="ignore",
+    )
 
 
+# -------------------- FOOTER -------------------- #
+st.markdown("---")
 
-    st.markdown("---")
+st.markdown(f"""
+<div class="footer">
 
-    st.markdown("""
-    <div class="footer">
+<h3>🤖 AI Resume Parser</h3>
 
-    <h3>🤖 AI Resume Parser</h3>
+<p>
+Powered by Google Gemini AI
+</p>
 
-    <p>
-    Powered by Google Gemini AI
-    </p>
+<p>
+Designed & Developed by <b>Tushar Patel</b>
+</p>
 
-    <p>
-    Designed & Developed by <b>Tushar Patel</b>
-    </p>
+<p style="font-size:13px;">
+AI-Powered Resume Parsing System • Version {APP_VERSION}
+</p>
 
-    <p style="font-size:13px;">
-    AI-Powered Resume Parsing System • Version 1.0
-    </p>
-
-    </div>
-    """, unsafe_allow_html=True)
+</div>
+""", unsafe_allow_html=True)

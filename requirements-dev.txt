@@ -1,0 +1,3 @@
+# Test and lint tools. CI installs these plus requirements.txt minus EasyOCR
+# (tests mock OCR, and EasyOCR pulls in multi-GB PyTorch).
+ruff==0.17.6

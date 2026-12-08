@@ -1,6 +1,8 @@
 venv/
+.venv/
 __pycache__/
-.streamlit/
+*.pyc
+.ruff_cache/
 .env
-temp/*
-!temp/.gitkeep
+.streamlit/secrets.toml
+temp/
