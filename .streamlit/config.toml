@@ -1,0 +1,13 @@
+[server]
+# Matches MAX_FILE_MB in config.py; the app re-checks the size itself.
+maxUploadSize = 5
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "dark"
+primaryColor = "#3B82F6"
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#1E293B"
+textColor = "#F8FAFC"
